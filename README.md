@@ -1,6 +1,4 @@
-There are bugs
-N6 Not in the middle
-Not copying building skins
+
 # SimpleSymmetryClone
 
 An admin-only symmetry building plugin for Rust (Oxide/uMod). Place a piece once and it is duplicated around a centre point. The copies stay linked, so deleting or upgrading one affects the others.
