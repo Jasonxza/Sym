@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Text;
 using Oxide.Core;
 using Oxide.Game.Rust;
 using Oxide.Game.Rust.Cui;
@@ -10,7 +11,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("SimpleSymmetryClone", "OpenAI", "1.9.1")]
+    [Info("SimpleSymmetryClone", "OpenAI", "1.9.2")]
     [Description("Admin-only rotational and mirrored building/deployable symmetry with a control panel, centre ESP and linked destruction.")]
     public class SimpleSymmetryClone : RustPlugin
     {
@@ -177,10 +178,15 @@ namespace Oxide.Plugins
             }
             else if (sub == "delete") state.HasCenter = false;
             else if (sub == "auto") AutoDetect(player);
+            else if (sub == "debug")
+            {
+                DebugDump(player);
+                return;
+            }
             else if (IsValidMode(sub)) state.Mode = sub;
             else
             {
-                SendReply(player, "Usage: /sym [ui|toggle|show|set|delete|here|auto|n2s|n3s|n4s|n6s|m2s|m4s]");
+                SendReply(player, "Usage: /sym [ui|toggle|show|set|delete|here|auto|debug|n2s|n3s|n4s|n6s|m2s|m4s]");
                 return;
             }
 
@@ -270,6 +276,85 @@ namespace Oxide.Plugins
         private void ShowCenterFor(PlayerState state, float seconds)
         {
             state.ShowUntil = Time.realtimeSinceStartup + seconds;
+        }
+
+        // ------------------------------------------------------------------
+        // /sym debug : print real foundation geometry (anchors, yaw, sockets) to the server console
+        // ------------------------------------------------------------------
+
+        private void DebugDump(BasePlayer player)
+        {
+            PlayerState state = GetState(player);
+            List<BuildingBlock> nearby = new List<BuildingBlock>();
+            Vis.Entities(player.transform.position, 20f, nearby, LayerMask.GetMask("Construction"));
+            List<BuildingBlock> foundations = nearby.Where(IsFoundation)
+                .OrderBy(b => Vector3.Distance(b.transform.position, player.transform.position))
+                .ToList();
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== SimpleSymmetryClone debug ===");
+            sb.AppendLine("Mode: " + state.Mode + " | Enabled: " + state.Enabled + " | HasCenter: " + state.HasCenter);
+            if (state.HasCenter) sb.AppendLine("Centre: " + state.Center.ToString("F4") + " | CentreYaw: " + state.CenterRotation.eulerAngles.y.ToString("F3"));
+            sb.AppendLine("Foundations within 20m: " + foundations.Count);
+
+            foreach (BuildingBlock b in foundations)
+            {
+                Vector3 mid = CentreOf(b.PrefabName, b.transform.position, b.transform.rotation);
+                sb.AppendLine("- " + b.PrefabName + " id=" + b.net.ID);
+                sb.AppendLine("    anchor=" + b.transform.position.ToString("F4") + " yaw=" + b.transform.eulerAngles.y.ToString("F3"));
+                sb.AppendLine("    middle(used)=" + mid.ToString("F4") + (state.HasCenter ? " distToCentre=" + FlatDistance(mid, state.Center).ToString("F4") : ""));
+                Vector3 learned;
+                if (centreOffsets.TryGetValue(b.PrefabName, out learned))
+                    sb.AppendLine("    learnedOffset=" + learned.ToString("F4"));
+                sb.AppendLine("    sockets: " + DumpSockets(b));
+            }
+
+            Puts(sb.ToString());
+            SendReply(player, "Debug dump for " + foundations.Count + " foundations printed to the server console (and logged). Copy it from there.");
+            try { LogToFile("debug", sb.ToString(), this, false); } catch { }
+        }
+
+        private string DumpSockets(BuildingBlock block)
+        {
+            try
+            {
+                object definition = GetMemberValue(block, "blockDefinition");
+                if (definition == null) return "no blockDefinition";
+                IEnumerable sockets = GetMemberValue(definition, "allSockets") as IEnumerable;
+                if (sockets == null) return "no allSockets";
+
+                StringBuilder sb = new StringBuilder();
+                foreach (object socket in sockets)
+                {
+                    if (socket == null) continue;
+                    object name = GetMemberValue(socket, "socketName");
+                    object local = GetMemberValue(socket, "position");
+                    string world = local is Vector3 ? block.transform.TransformPoint((Vector3)local).ToString("F4") : "?";
+                    sb.Append("[" + name + " local=" + (local is Vector3 ? ((Vector3)local).ToString("F4") : "?") + " world=" + world + "] ");
+                }
+                return sb.Length == 0 ? "none" : sb.ToString();
+            }
+            catch (Exception ex)
+            {
+                return "error: " + ex.Message;
+            }
+        }
+
+        // Reads a public/non-public field or property by name, searching base types too
+        private object GetMemberValue(object target, string name)
+        {
+            if (target == null) return null;
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            Type type = target.GetType();
+            while (type != null)
+            {
+                FieldInfo field = type.GetField(name, flags | BindingFlags.DeclaredOnly);
+                if (field != null) return field.GetValue(target);
+                PropertyInfo property = type.GetProperty(name, flags | BindingFlags.DeclaredOnly);
+                if (property != null && property.CanRead && property.GetIndexParameters().Length == 0) return property.GetValue(target, null);
+                type = type.BaseType;
+            }
+            return null;
         }
 
         // Snap to 30 degrees so axes line up with triangle/hex foundations
