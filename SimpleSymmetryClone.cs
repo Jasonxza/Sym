@@ -10,7 +10,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("SimpleSymmetryClone", "OpenAI", "1.9.0")]
+    [Info("SimpleSymmetryClone", "OpenAI", "1.9.1")]
     [Description("Admin-only rotational and mirrored building/deployable symmetry with a control panel, centre ESP and linked destruction.")]
     public class SimpleSymmetryClone : RustPlugin
     {
@@ -351,20 +351,46 @@ namespace Oxide.Plugins
             }
             candidates.Add(Average(pts));
 
+            const float MatchTolerance = 0.25f;
             Vector3? best = null;
             string bestMode = null;
             foreach (string mode in modes)
             {
                 PlayerState probe = new PlayerState { Mode = mode, CenterRotation = yaw, HasCenter = true };
-                float bestDist = float.MaxValue;
-                foreach (Vector3 candidate in candidates)
+                bool found = false;
+                Vector3 pick = Vector3.zero;
+
+                // A rotationally symmetric set of pieces has its centroid exactly on the centre of rotation,
+                // so for the normal modes use that instead of a nearby "close enough" candidate.
+                if (mode.StartsWith("n"))
                 {
-                    probe.Center = candidate;
-                    if (!LayoutIsSymmetric(pts, probe)) continue;
-                    float d = FlatDistance(candidate, aim);
-                    if (d < bestDist) { bestDist = d; best = candidate; }
+                    probe.Center = Average(pts);
+                    if (WorstMismatch(pts, probe) <= MatchTolerance) { pick = probe.Center; found = true; }
                 }
-                if (best.HasValue) { bestMode = mode; break; }
+
+                // Otherwise (mirror modes, or extra non-symmetric pieces) take the candidate that fits best,
+                // using distance to the aim point only to break ties.
+                if (!found)
+                {
+                    float bestScore = float.MaxValue;
+                    float bestDist = float.MaxValue;
+                    foreach (Vector3 candidate in candidates)
+                    {
+                        probe.Center = candidate;
+                        float score = WorstMismatch(pts, probe);
+                        if (score > MatchTolerance) continue;
+                        float d = FlatDistance(candidate, aim);
+                        if (score < bestScore - 0.02f || (Mathf.Abs(score - bestScore) <= 0.02f && d < bestDist))
+                        {
+                            bestScore = score;
+                            bestDist = d;
+                            pick = candidate;
+                            found = true;
+                        }
+                    }
+                }
+
+                if (found) { best = pick; bestMode = mode; break; }
             }
 
             if (!best.HasValue)
@@ -454,9 +480,9 @@ namespace Oxide.Plugins
 
                 float bestScore = float.MaxValue;
                 Vector3 best = Vector3.zero;
-                for (float x = -2f; x <= 2.001f; x += 0.1f)
+                for (float x = -2.5f; x <= 2.501f; x += 0.1f)
                 {
-                    for (float z = -2f; z <= 2.001f; z += 0.1f)
+                    for (float z = -2.5f; z <= 2.501f; z += 0.1f)
                     {
                         Vector3 o = new Vector3(x, 0f, z);
                         float score = OffsetScore(o, anchors, rotations, probe);
@@ -464,19 +490,26 @@ namespace Oxide.Plugins
                     }
                 }
 
-                // Refine around the best coarse hit
-                Vector3 coarse = best;
-                for (float x = coarse.x - 0.1f; x <= coarse.x + 0.1001f; x += 0.02f)
+                // Refine: shrinking pattern search down to sub-millimetre steps, so the learned offset is accurate
+                float stepSize = 0.1f;
+                for (int guard = 0; guard < 600 && stepSize > 0.0005f; guard++)
                 {
-                    for (float z = coarse.z - 0.1f; z <= coarse.z + 0.1001f; z += 0.02f)
+                    bool improved = false;
+                    for (int dx = -1; dx <= 1; dx++)
                     {
-                        Vector3 o = new Vector3(x, 0f, z);
-                        float score = OffsetScore(o, anchors, rotations, probe);
-                        if (score < bestScore) { bestScore = score; best = o; }
+                        for (int dz = -1; dz <= 1; dz++)
+                        {
+                            if (dx == 0 && dz == 0) continue;
+                            Vector3 o = new Vector3(best.x + dx * stepSize, 0f, best.z + dz * stepSize);
+                            float score = OffsetScore(o, anchors, rotations, probe);
+                            if (score < bestScore - 0.00001f) { bestScore = score; best = o; improved = true; }
+                        }
                     }
+                    if (!improved) stepSize *= 0.5f;
                 }
 
-                if (bestScore <= 0.3f)
+                // Only trust a near-perfect fit (a loose fit is what put the centre off before)
+                if (bestScore <= 0.08f)
                 {
                     offset = best;
                     return true;
@@ -893,13 +926,19 @@ namespace Oxide.Plugins
             List<BaseEntity> found = new List<BaseEntity>();
             Vis.Entities(centre, 1.0f, found);
             return found.Any(e => e != null && !e.IsDestroyed && e.PrefabName == prefab &&
-                                  FlatDistance(CentreOf(prefab, e.transform.position, e.transform.rotation), centre) < 0.3f);
+                                  Vector3.Distance(CentreOf(prefab, e.transform.position, e.transform.rotation), centre) < 0.3f); // full 3D distance: a half wall stacked above another is NOT a duplicate
         }
 
         private void CreateSymmetryCopies(BasePlayer player, BaseEntity source, string prefab, Vector3 sourcePosition,
             Quaternion sourceRotation, ulong skin, float health, BuildingGrade.Enum? grade, PlayerState state)
         {
             if (source == null || source.IsDestroyed || string.IsNullOrEmpty(prefab)) return;
+
+            // Read grade and skin from the source as it is NOW (a skin can be applied just after placement)
+            skin = source.skinID;
+            BuildingBlock liveSource = source as BuildingBlock;
+            if (liveSource != null) grade = liveSource.grade;
+
             List<TransformResult> results = GetTransforms(sourcePosition, sourceRotation, state);
             int made = 0;
             int max = Mathf.Clamp(config.MaximumCopiesPerPlacement, 1, 12);
@@ -910,7 +949,7 @@ namespace Oxide.Plugins
             foreach (TransformResult result in results)
             {
                 if (made >= max) break;
-                if (FlatDistance(CentreOf(prefab, result.Position, result.Rotation), CentreOf(prefab, sourcePosition, sourceRotation)) < 0.1f) continue; // lands on the source
+                if (Vector3.Distance(CentreOf(prefab, result.Position, result.Rotation), CentreOf(prefab, sourcePosition, sourceRotation)) < 0.1f) continue; // lands on the source
                 if (AlreadyThere(result.Position, result.Rotation, prefab)) continue;                                                                    // lands on an existing piece
 
                 BaseEntity copy = GameManager.server.CreateEntity(prefab, result.Position, result.Rotation, true);
@@ -928,11 +967,7 @@ namespace Oxide.Plugins
 
                 BuildingBlock newBlock = copy as BuildingBlock;
                 if (newBlock != null && grade.HasValue)
-                {
-                    newBlock.SetGrade(grade.Value);
-                    newBlock.health = newBlock.MaxHealth();
-                    newBlock.SendNetworkUpdateImmediate();
-                }
+                    ApplyGradeAndSkin(newBlock, grade.Value, config.CopySkins ? skin : 0UL);
 
                 BaseEntity copyRef = copy;
                 if (config.CopyDeployableInventories)
@@ -1047,31 +1082,92 @@ namespace Oxide.Plugins
             });
         }
 
-        private object OnStructureUpgrade(BaseCombatEntity entity, BasePlayer player, BuildingGrade.Enum grade)
+        // Oxide calls one of these two depending on the Rust version (newer builds pass the building skin too)
+        private object OnStructureUpgrade(BuildingBlock block, BasePlayer player, BuildingGrade.Enum grade)
         {
-            if (!config.LinkedUpgrade) return null;
-            BuildingBlock block = entity as BuildingBlock;
-            if (block == null || !IsAllowed(player)) return null;
+            LinkUpgrade(block, player);
+            return null;
+        }
+
+        private object OnStructureUpgrade(BuildingBlock block, BasePlayer player, BuildingGrade.Enum grade, ulong skin)
+        {
+            LinkUpgrade(block, player);
+            return null;
+        }
+
+        // Once the upgrade has finished, copy the source's real grade AND building skin onto every linked piece
+        private void LinkUpgrade(BuildingBlock block, BasePlayer player)
+        {
+            if (!config.LinkedUpgrade || block == null || !IsAllowed(player)) return;
 
             Group group;
-            if (!groups.TryGetValue(block, out group)) return null;
+            if (!groups.TryGetValue(block, out group)) return;
 
             List<BuildingBlock> others = group.Members
                 .Select(m => m as BuildingBlock)
                 .Where(b => b != null && !b.IsDestroyed && b != block)
                 .ToList();
 
-            timer.Once(0.1f, () =>
+            timer.Once(0.3f, () =>
             {
+                if (block == null || block.IsDestroyed) return;
+                BuildingGrade.Enum grade = block.grade;
+                ulong skin = config.CopySkins ? block.skinID : 0UL;
                 foreach (BuildingBlock other in others)
                 {
-                    if (other == null || other.IsDestroyed || other.grade == grade) continue;
-                    other.SetGrade(grade);
-                    other.health = other.MaxHealth();
-                    other.SendNetworkUpdateImmediate();
+                    if (other == null || other.IsDestroyed) continue;
+                    if (other.grade == grade && other.skinID == skin) continue;
+                    ApplyGradeAndSkin(other, grade, skin);
                 }
             });
-            return null;
+        }
+
+        // Sets grade and building skin together. Setting the grade on its own resets the skin, which is why skins were lost.
+        private void ApplyGradeAndSkin(BuildingBlock block, BuildingGrade.Enum grade, ulong skin)
+        {
+            if (block == null || block.IsDestroyed) return;
+
+            bool applied = false;
+            try
+            {
+                MethodInfo method = typeof(BuildingBlock).GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                    .FirstOrDefault(m => m.Name == "ChangeGradeAndSkin");
+                if (method != null)
+                {
+                    ParameterInfo[] parameters = method.GetParameters();
+                    object[] args = new object[parameters.Length];
+                    for (int i = 0; i < parameters.Length; i++)
+                    {
+                        Type t = parameters[i].ParameterType;
+                        if (t == typeof(BuildingGrade.Enum)) args[i] = grade;
+                        else if (t == typeof(ulong)) args[i] = skin;
+                        else if (t == typeof(bool)) args[i] = parameters[i].HasDefaultValue ? parameters[i].DefaultValue : true;
+                        else args[i] = parameters[i].HasDefaultValue ? parameters[i].DefaultValue : null;
+                    }
+                    method.Invoke(block, args);
+                    applied = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                PrintWarning("ChangeGradeAndSkin failed, using fallback: " + ex.Message);
+            }
+
+            if (!applied)
+            {
+                // Fallback for builds without that method: set the grade first, then the skin, then refresh
+                block.SetGrade(grade);
+                block.skinID = skin;
+                try
+                {
+                    MethodInfo refresh = typeof(BuildingBlock).GetMethod("UpdateSkin", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+                    if (refresh != null) refresh.Invoke(block, null);
+                }
+                catch { }
+            }
+
+            block.health = block.MaxHealth();
+            block.SendNetworkUpdateImmediate();
         }
 
         // ------------------------------------------------------------------
